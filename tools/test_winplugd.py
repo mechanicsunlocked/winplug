@@ -804,6 +804,160 @@ class Launcher(unittest.TestCase):
             dm.reconcile()
             self.assertEqual(q.qdevs, {"winplug-1609-3a04": "/dev/bus/usb/003/009"})
 
+    # -- port follow: a device that restarts as another id ---------------------
+
+    def plug_as(self, cfg, name, vid, pid, devnum, ifaces=()):
+        """A device at port `name`; ifaces are (class, subclass, protocol, driver)."""
+        dev = os.path.join(cfg.sysfs, name)
+        shutil.rmtree(dev, ignore_errors=True)
+        os.makedirs(dev)
+        for k, v in dict(idVendor=vid, idProduct=pid, bDeviceClass="00", busnum="3", devnum=str(devnum)).items():
+            with open(os.path.join(dev, k), "w") as f:
+                f.write(v + "\n")
+        for n, (cls, sub, proto, drv) in enumerate(ifaces):
+            i = os.path.join(dev, "%s:1.%d" % (name, n))
+            os.makedirs(i)
+            for k, v in (("bInterfaceClass", cls), ("bInterfaceSubClass", sub), ("bInterfaceProtocol", proto)):
+                with open(os.path.join(i, k), "w") as f:
+                    f.write(v + "\n")
+            if drv:
+                os.symlink("../../drivers/" + drv, os.path.join(i, "driver"))
+
+    def restart_rig(self, d):
+        """The stick is in Windows on port 3-3, then leaves it."""
+        dm, q = self.replug_rig(d, drivers=())
+        dm.reconcile(); dm.reconcile()
+        self.assertEqual(dm.status["1609:3a04"], "attached")
+        shutil.rmtree(os.path.join(dm.cfg.sysfs, "3-3"))
+        dm.udev_kick = True; dm.reconcile()
+        self.assertEqual(dm.left_port.get("3-3", ("",))[0], "1609:3a04")
+        return dm, q
+
+    def test_a_device_that_restarts_as_a_bootloader_follows_it_to_windows(self):
+        with tempfile.TemporaryDirectory() as d:
+            dm, q = self.restart_rig(d)
+            self.plug_as(dm.cfg, "3-3", "0483", "df11", 11, [("fe", "01", "02", "")])     # a DFU bootloader
+            dm.udev_kick = True; dm.reconcile()
+            self.assertIn("0483:df11", dm.store.assigned, "the newcomer on the port is assigned")
+            self.assertIn("stick restarted", dm.store.assigned["0483:df11"]["name"])
+            self.assertIn("device_add usb-host,hostdevice=/dev/bus/usb/003/011,id=winplug-0483-df11,bus=xhci.0",
+                          self.changes(q))
+            with open(dm.cfg.state) as f:
+                self.assertIn("0483:df11", json.load(f)["assigned"], "and it is saved")
+            # A HID bootloader that is not a keyboard or mouse follows too.
+        with tempfile.TemporaryDirectory() as d:
+            dm, q = self.restart_rig(d)
+            self.plug_as(dm.cfg, "3-3", "1209", "beef", 12, [("03", "00", "00", "usbhid")])
+            dm.udev_kick = True; dm.reconcile()
+            self.assertIn("1209:beef", dm.store.assigned)
+
+    def test_a_keyboard_mouse_or_stick_on_that_port_stays_on_linux(self):
+        for ifaces in ([("03", "01", "01", "usbhid")], [("03", "01", "02", "usbhid")],
+                       [("08", "06", "50", "usb-storage")], [("08", "06", "50", "")]):
+            with tempfile.TemporaryDirectory() as d:
+                dm, q = self.restart_rig(d)
+                self.plug_as(dm.cfg, "3-3", "046d", "c31c", 11, ifaces)
+                dm.udev_kick = True; dm.reconcile()
+                self.assertNotIn("046d:c31c", dm.store.assigned, ifaces)
+                self.assertEqual(dm.left_port, {}, "and the port is not watched any more")
+
+    def test_follow_is_only_for_the_same_port_and_only_for_a_moment(self):
+        with tempfile.TemporaryDirectory() as d:
+            dm, q = self.restart_rig(d)
+            self.plug_as(dm.cfg, "3-4", "0483", "df11", 11)                  # another port
+            dm.udev_kick = True; dm.reconcile()
+            self.assertNotIn("0483:df11", dm.store.assigned)
+        with tempfile.TemporaryDirectory() as d:
+            dm, q = self.restart_rig(d)
+            dm.left_port["3-3"] = ("1609:3a04", time.monotonic() - w.FOLLOW_SECONDS - 1)
+            self.plug_as(dm.cfg, "3-3", "0483", "df11", 11)                  # too late
+            dm.udev_kick = True; dm.reconcile()
+            self.assertNotIn("0483:df11", dm.store.assigned)
+        with tempfile.TemporaryDirectory() as d:
+            dm, q = self.restart_rig(d)
+            dm.cfg.follow_port = False                                       # switched off
+            self.plug_as(dm.cfg, "3-3", "0483", "df11", 11)
+            dm.udev_kick = True; dm.reconcile()
+            self.assertNotIn("0483:df11", dm.store.assigned)
+
+    def test_a_device_taken_back_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as d:
+            dm, q = self.replug_rig(d, drivers=())
+            dm.reconcile(); dm.reconcile()
+            c, peer = self.client(dm)
+            dm.handle(c, {"cmd": "detach", "key": "1609:3a04"})
+            shutil.rmtree(os.path.join(dm.cfg.sysfs, "3-3"))
+            self.plug_as(dm.cfg, "3-3", "0483", "df11", 11)
+            dm.udev_kick = True; dm.reconcile()
+            self.assertNotIn("0483:df11", dm.store.assigned)
+
+    def test_the_original_coming_back_closes_the_port(self):
+        with tempfile.TemporaryDirectory() as d:
+            dm, q = self.restart_rig(d)
+            self.plug(dm.cfg, 13, drivers=())
+            dm.udev_kick = True; dm.reconcile(); dm.reconcile()
+            self.assertEqual(dm.status["1609:3a04"], "attached")
+            self.assertEqual(dm.left_port, {})
+
+    def test_a_recreate_that_meets_the_old_device_looks_again_soon(self):
+        with tempfile.TemporaryDirectory() as d:
+            dm, q = self.replug_rig(d)
+            dm.reconcile(); dm.reconcile()
+            # QEMU takes its time to let the old device go: device_del is
+            # accepted, the id stays taken for a moment.
+            fake = w.hmp
+            w.hmp = lambda path, command, timeout=5.0: "" if command.startswith("device_del") else fake(path, command, timeout)
+            self.plug(dm.cfg, 10)                            # replugged at a new node
+            dm.pending_reconcile_at = 0.0
+            dm.reconcile()                                   # swap: del, then add meets Duplicate
+            self.assertIn("1609:3a04", dm.recreate)
+            self.assertEqual(dm.status["1609:3a04"], "attaching")
+            self.assertTrue(0 < dm.pending_reconcile_at - time.monotonic() <= 0.6)
+
+    # -- the sleep block -------------------------------------------------------
+
+    def test_sleep_is_blocked_while_a_device_is_in_windows(self):
+        with tempfile.TemporaryDirectory() as d:
+            dm, q = self.replug_rig(d, drivers=())
+            log = os.path.join(d, "inhibit.log")
+            fake = os.path.join(d, "systemd-inhibit")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\necho "$@" >> %s\nexec sleep 60\n' % log)
+            os.chmod(fake, 0o755)
+            dm.cfg.inhibit_cmd = fake
+            dm.inhibit_enabled = True
+            self.addCleanup(dm.release_inhibit)
+            now = time.monotonic()
+            dm.reconcile(); dm.update_inhibit(now)
+            self.assertIsNotNone(dm.inhibitor, "attaching counts: the device is on its way in")
+            dm.reconcile(); dm.update_inhibit(now + 1)
+            first = dm.inhibitor
+            self.assertTrue(dm.state_message()["vm"]["sleep_blocked"])
+            for _ in range(50):
+                if os.path.exists(log): break
+                time.sleep(0.05)
+            with open(log) as f:
+                args = f.read()
+            self.assertIn("--what=sleep:idle:handle-lid-switch", args)
+            self.assertIn("--mode=block", args)
+            # Unplugged: the block stays for the grace time, then goes.
+            shutil.rmtree(os.path.join(dm.cfg.sysfs, "3-3"))
+            dm.udev_kick = True; dm.reconcile()
+            dm.update_inhibit(now + 2)
+            self.assertIs(dm.inhibitor, first, "one block, not one per tick")
+            dm.update_inhibit(now + 2 + w.INHIBIT_GRACE_SECONDS)
+            self.assertIsNone(dm.inhibitor)
+            self.assertIsNotNone(first.poll(), "the inhibitor process is gone")
+            self.assertFalse(dm.state_message()["vm"]["sleep_blocked"])
+
+    def test_no_sleep_block_without_root_or_when_switched_off(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.environ.pop("WINPLUG_INHIBIT_CMD", None)
+            cfg, dm = self.daemon(d)
+            self.assertEqual(dm.inhibit_enabled, os.geteuid() == 0)
+            cfg, dm = self.daemon(d, "[winplug]\ninhibit_sleep = false\n")
+            self.assertFalse(dm.inhibit_enabled)
+
     def test_a_node_qemu_may_not_open_is_no_access(self):
         with tempfile.TemporaryDirectory() as d:
             dm, q = self.replug_rig(d)

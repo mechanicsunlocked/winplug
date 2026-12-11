@@ -19,7 +19,23 @@ trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$work"' EXIT
 fail=0
 pass() { printf '  PASS  %s\n' "$*"; }
 flunk() { printf '  FAIL  %s\n' "$*"; fail=1; }
-ctl() { printf '%s\n' "$*" | nc -U -q1 -w2 "$work/ctl.sock"; }
+# Talk to a Unix socket like `nc -U -q1 -w2`, without needing netcat
+# (Omarchy does not install it): send stdin, then print what comes back until
+# the peer closes or stays quiet for a second (two seconds at most).
+usock() {
+    python3 -c '
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(sys.argv[1])
+s.sendall(sys.stdin.buffer.read())
+end = time.monotonic() + 2; s.settimeout(1)
+while time.monotonic() < end:
+    try: b = s.recv(65536)
+    except socket.timeout: break
+    if not b: break
+    sys.stdout.buffer.write(b); sys.stdout.flush()
+' "$1"
+}
+ctl() { printf '%s\n' "$*" | usock "$work/ctl.sock"; }
 dump() { ctl dump; }
 
 # A fake sysfs with one dongle and one hub.
@@ -136,7 +152,7 @@ dump | grep -q '"winplug-1a86-7523"' && flunk "qdev still there" || pass "device
 grep -q '1a86:7523' "$work/state.json" && flunk "still assigned" || pass "assignment cleared"
 
 echo "7. stale guest device"
-printf 'device_add usb-host,vendorid=0x0403,productid=0x6001,id=winplug-0403-6001,bus=xhci.0\n' | nc -U -q1 -w2 "$work/monitor.sock" >/dev/null
+printf 'device_add usb-host,vendorid=0x0403,productid=0x6001,id=winplug-0403-6001,bus=xhci.0\n' | usock "$work/monitor.sock" >/dev/null
 # Nothing is assigned now, so only the slow audit (4s in this test) looks.
 for i in $(seq 1 40); do dump | grep -q '"winplug-0403-6001"' || break; sleep 0.25; done
 dump | grep -q '"winplug-0403-6001"' && flunk "stale device left in guest" || pass "unassigned device removed from guest by the audit"
@@ -177,8 +193,8 @@ cli remove 0403:6001 >/dev/null
 
 echo "9. bad input"
 out=$(cli add nonsense 2>&1); grep -qi 'no device' <<<"$out" && pass "unknown device rejected" || flunk "bad input accepted: $out"
-printf '{"cmd":"attach","key":"../etc"}\n' | nc -U -q1 -w2 "$WINPLUG_SOCKET" | grep -q '"ok":false' && pass "malformed key rejected" || flunk "malformed key"
-printf 'not json\n' | nc -U -q1 -w2 "$WINPLUG_SOCKET" | grep -q 'bad request' && pass "garbage rejected" || flunk "garbage"
+printf '{"cmd":"attach","key":"../etc"}\n' | usock "$WINPLUG_SOCKET" | grep -q '"ok":false' && pass "malformed key rejected" || flunk "malformed key"
+printf 'not json\n' | usock "$WINPLUG_SOCKET" | grep -q 'bad request' && pass "garbage rejected" || flunk "garbage"
 
 echo "10. starting and stopping Windows through Omarchy's launcher (a fake one)"
 # A second helper whose container does not exist, a fake omarchy-windows-vm

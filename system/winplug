@@ -251,6 +251,8 @@ def cmd_status(args):
         st["vm"]["message"], st["assigned_count"], st["attached_count"],
         "has USB access" if st["vm"]["compose_patched"] else "NOT patched",
         " · autostart on" if st["vm"].get("autostart") else ""))
+    if st["vm"].get("sleep_blocked"):
+        print("Sleep and lid-close suspend are blocked while a device is in Windows.")
 
 
 def cmd_change(args, cmd):
@@ -779,6 +781,8 @@ def cmd_doctor(args):
         check("winplug launch" in entry, "the Windows app entry runs winplug launch",
               "the Windows app entry runs %r: run install.sh again to rewire it (that path prompts for passwords)" % entry)
     print("  info autostart is %s" % ("on" if vm.get("autostart") else "off"))
+    if vm.get("sleep_blocked"):
+        print("  info sleep and lid-close suspend are blocked: a device is in Windows")
     plug = os.path.expanduser("~/.config/omarchy/plugins/io.github.mechanicsunlocked.winplug/manifest.json")
     check(os.path.exists(plug), "bar plugin installed", "bar plugin not installed: see README")
     for d in st["devices"]:

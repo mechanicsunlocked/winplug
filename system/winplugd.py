@@ -92,6 +92,18 @@ VM_JOB_TIMEOUT = {"up": 300, "down": 200}
 # the boot (an upgrade, a crash restart, a service enabled by hand) is not
 # booting, and does not start Windows on its own.
 AUTOSTART_BOOT_WINDOW = 15 * 60
+# A device that leaves a USB port while it is in Windows, and a device with
+# another vendor:product id that turns up on that same port this soon after,
+# are taken to be one device restarting: a flasher that reboots its target, or
+# the interface itself, into a bootloader.  The newcomer goes to Windows at
+# once, because the tool in there is waiting for it.
+FOLLOW_SECONDS = 20.0
+# While a device is in Windows, the laptop may not sleep (and closing the lid
+# does not suspend it): sleep cuts USB power, and a firmware flash that loses
+# power half way can leave the part dead.  The block outlasts the device by
+# this long, so the moment a device restarts does not open a gap.
+INHIBIT_GRACE_SECONDS = 30.0
+INHIBIT_WHAT = "sleep:idle:handle-lid-switch"
 
 # Bounds on what the daemon will hold or do for anyone else.  None of them is
 # near what the bar and the CLI need; they exist so that neither a client on
@@ -138,6 +150,8 @@ class Config:
             "vm_tool": "/usr/bin/omarchy-windows-vm",
             "autostart": "false",
             "autostart_delay": "15",
+            "inhibit_sleep": "true",
+            "follow_port": "true",
         }})
         if os.path.exists(path):
             cp.read(path)
@@ -155,6 +169,8 @@ class Config:
         self.vm_tool = env("WINPLUG_VM_TOOL", s["vm_tool"])
         self.autostart = s.getboolean("autostart") or bool(env("WINPLUG_AUTOSTART"))
         self.autostart_delay = float(env("WINPLUG_AUTOSTART_DELAY", s["autostart_delay"]))
+        self.inhibit_sleep = s.getboolean("inhibit_sleep") and not env("WINPLUG_NO_INHIBIT")
+        self.follow_port = s.getboolean("follow_port")
         # Test hooks.  None of these are read from the config file on purpose.
         self.sysfs = env("WINPLUG_SYSFS", "/sys/bus/usb/devices")
         self.monitor_override = env("WINPLUG_MONITOR")        # absolute HMP socket path
@@ -162,6 +178,8 @@ class Config:
         self.no_udev = bool(env("WINPLUG_NO_UDEV"))
         self.vm_runner = env("WINPLUG_VM_RUNNER", "systemd-run")   # "direct" in tests
         self.trust_vm_tool = bool(env("WINPLUG_TRUST_VM_TOOL"))    # tests: user-owned fake tool
+        # The program that holds the sleep block; tests put a fake in its place.
+        self.inhibit_cmd = env("WINPLUG_INHIBIT_CMD", "systemd-inhibit")
         self.uid = None
         self.gid = None
         self.home = None
@@ -323,6 +341,40 @@ def tags_for(d):
     if d["speed"] in ("5000", "10000", "20000"):
         tags.append("USB 3")
     return tags
+
+
+def interface_classes(sysfs, sysname):
+    """(class, subclass, protocol) of each of the device's interfaces, as the
+    hex strings sysfs shows."""
+    out = []
+    d = os.path.join(sysfs, sysname)
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for entry in names:
+        if re.fullmatch(re.escape(sysname) + r":\d+\.\d+", entry):
+            i = os.path.join(d, entry)
+            out.append((_read(i + "/bInterfaceClass"), _read(i + "/bInterfaceSubClass"),
+                        _read(i + "/bInterfaceProtocol")))
+    return out
+
+
+def may_follow(sysfs, dev):
+    """Whether a device that turned up on a port a device in Windows just left
+    may be sent after it without a click.  Not a keyboard or mouse (a HID
+    boot interface), not storage, not a camera or a Bluetooth radio: plugging
+    one of those into the port right after the bike interface must leave it on
+    Linux.  A HID device that is not a keyboard or mouse can follow: plenty of
+    bootloaders are HID."""
+    if set(dev["tags"]) & {"storage", "camera", "bluetooth radio"}:
+        return False
+    for cls, sub, proto in interface_classes(sysfs, dev["sysname"]):
+        if cls == "08":
+            return False                    # mass storage, whatever its driver
+        if cls == "03" and sub == "01" and proto in ("01", "02"):
+            return False                    # boot keyboard / boot mouse
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -841,6 +893,18 @@ class Daemon:
         self.launcher_ok = cfg.trust_vm_tool or tool_trusted(cfg.vm_tool)
         self.autostart_at = 0.0
         self.autostart_marker = os.path.join(os.path.dirname(cfg.socket), "autostarted")
+        self.present = None
+        # Port follow (see FOLLOW_SECONDS): the port each device in Windows
+        # sits on, and the ports such a device left a moment ago.
+        self.port_of = {}            # key -> sysfs name of its port ("3-7")
+        self.left_port = {}          # sysfs name -> (key that left it, when)
+        # The sleep block: a systemd-inhibit child, held while a device is in
+        # Windows.  Root only (logind asks anyone else for a password), or a
+        # fake one in the tests.
+        self.inhibit_enabled = cfg.inhibit_sleep and (os.geteuid() == 0 or "WINPLUG_INHIBIT_CMD" in os.environ)
+        self.inhibitor = None
+        self.inhibit_until = 0.0
+        self.inhibit_retry_at = 0.0
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -907,6 +971,7 @@ class Daemon:
                 pass
         if self.udev:
             self.udev.terminate()
+        self.release_inhibit()
 
     def open_socket(self):
         path = self.cfg.socket
@@ -1113,6 +1178,7 @@ class Daemon:
                 return reply(False, "key must look like 1a2b:3c4d")
             was = self.store.assigned.pop(key, None)
             self.store.save()
+            self.forget_port(key)
             self.status[key] = "detaching"
             self.add_failed.pop(key, None)
             err = self.qemu_remove(key)
@@ -1371,7 +1437,104 @@ class Daemon:
             self.home_checked = now
             self.fix_home_modes()
         self.reconcile()
+        self.update_inhibit(now)
         self.broadcast_state()
+
+    # -- the sleep block ------------------------------------------------------
+
+    def update_inhibit(self, now):
+        """Hold a block on sleep, idle sleep and the lid switch while any
+        device is in Windows (or on its way back in after a restart), and for
+        INHIBIT_GRACE_SECONDS after.  Released as soon as that is over, so a
+        laptop with nothing in Windows sleeps as it always did."""
+        if not self.inhibit_enabled:
+            return
+        present = self.present or {}
+        want = self.vm.running and any(self.status.get(k) in ("attached", "attaching")
+                                       for k in self.store.assigned if k in present)
+        if want:
+            self.inhibit_until = now + INHIBIT_GRACE_SECONDS
+        hold = now < self.inhibit_until
+        p = self.inhibitor
+        if p is not None and p.poll() is not None:
+            log.warning("the sleep block ended by itself (exit %s)", p.returncode)
+            self.inhibitor = p = None
+            self.inhibit_retry_at = now + 10
+        if hold and p is None and now >= self.inhibit_retry_at:
+            try:
+                self.inhibitor = subprocess.Popen(
+                    [self.cfg.inhibit_cmd, "--what=" + INHIBIT_WHAT, "--who=Winplug",
+                     "--why=A USB device is in the Windows VM; sleep would cut it off",
+                     "--mode=block", "sleep", "infinity"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                log.info("sleep and lid-close suspend blocked while a USB device is in Windows")
+            except OSError as e:
+                log.warning("cannot block sleep: %s", e)
+                self.inhibit_retry_at = now + 60
+        elif not hold and p is not None:
+            self.release_inhibit()
+            log.info("sleep allowed again: no USB device in Windows")
+
+    def release_inhibit(self):
+        p, self.inhibitor = self.inhibitor, None
+        if p is None:
+            return
+        try:
+            p.terminate()
+            p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        except OSError:
+            pass
+
+    # -- port follow ------------------------------------------------------------
+
+    def forget_port(self, key):
+        self.port_of.pop(key, None)
+        for port, (k, _) in list(self.left_port.items()):
+            if k == key:
+                del self.left_port[port]
+
+    def follow_ports(self, present, now):
+        """A device in Windows that restarts as another vendor:product (a
+        bootloader, a flasher's second stage) comes back on the same port
+        within seconds, as a device nobody has assigned.  Assign it, so it goes
+        to Windows now and every time after: waiting for a click would let the
+        tool in Windows time out half way through a flash."""
+        assigned = self.store.assigned
+        for key in assigned:
+            dev = present.get(key)
+            if dev is not None:
+                # An assigned device on the port (the one that left, back
+                # again, or one assigned already): nothing to follow there.
+                self.left_port.pop(dev["sysname"], None)
+                if self.status.get(key) == "attached":
+                    self.port_of[key] = dev["sysname"]
+            elif key in self.port_of:
+                self.left_port[self.port_of.pop(key)] = (key, now)
+        for port, (_, t) in list(self.left_port.items()):
+            if now - t > FOLLOW_SECONDS:
+                del self.left_port[port]
+        if not self.cfg.follow_port or not self.left_port:
+            return
+        for key, dev in present.items():
+            if key in assigned or dev["sysname"] not in self.left_port:
+                continue
+            parent, _ = self.left_port.pop(dev["sysname"])
+            if not may_follow(self.cfg.sysfs, dev):
+                log.info("%s (%s) is on the port %s just left, but it is a %s; it stays on Linux",
+                         key, dev["name"], parent, "keyboard, mouse, storage or radio")
+                continue
+            pname = assigned.get(parent, {}).get("name", parent)
+            name = ("%s (%s restarted)" % (dev["name"], pname))[:120]
+            assigned[key] = {"name": name, "added": time.time()}
+            self.store.save()
+            self.unattached_since.pop(key, None)
+            self.add_failed.pop(key, None)
+            self.udev_kick = True               # look at the monitor in this pass
+            log.warning("%s left port %s and %s (%s) came up there: sending it to Windows too",
+                        parent, dev["sysname"], key, dev["name"])
 
     def check_job(self, now):
         """A job whose worker vanished without a result would leave the bar
@@ -1434,7 +1597,10 @@ class Daemon:
             self.add_failed.clear()
             self.qdev_node.clear()
             self.by_node = True
+            self.port_of.clear()
+            self.left_port.clear()
             return
+        self.follow_ports(present, now)
         if vm.pid != self.audited_pid:
             # Another QEMU: nothing known about the last one's devices holds.
             self.qdev_node.clear()
@@ -1506,6 +1672,7 @@ class Daemon:
             elif qid in qdevs:
                 self.status[key] = "attached"
                 self.detail[key] = ""
+                self.port_of[key] = dev["sysname"]        # for follow_ports
                 self.unattached_since.pop(key, None)
                 self.recreate.discard(key)
                 self.add_failed.pop(key, None)
@@ -1523,7 +1690,11 @@ class Daemon:
                 # A deleted qdev may take a moment to go; keep trying to add.
                 err = self.qemu_add(key, dev)
                 if err and "Duplicate" in err:
+                    # The old one is still going.  Look again in half a
+                    # second, not at the next tick: a flasher in Windows is
+                    # waiting for this device.
                     self.status[key] = "attaching"
+                    self.schedule_reconcile(0.5)
                     continue
                 # Keep the original timestamp: the clock towards "no-access"
                 # runs from when the device first sat unattached, not from
@@ -1749,6 +1920,7 @@ class Daemon:
                 "job": self.job["kind"] if self.job else "",
                 "autostart": bool(self.cfg.autostart),
                 "launcher": bool(self.launcher_ok),
+                "sleep_blocked": self.inhibitor is not None,
             },
             "devices": devices,
             "assigned_count": len(self.store.assigned),

@@ -74,6 +74,24 @@ Panel {
   // The question opens on "Cancel", never on the destructive button: Enter
   // on its own does not shut Windows down (the kit's default is the other way).
   onStopConfirmOpenChanged: if (stopConfirmOpen) stopConfirm.selectedIndex = 0
+  // "Take it back?" -- for a device that is in use in Windows.  Taking it out
+  // in the middle of a firmware flash can leave the part dead, so one stray
+  // click must not do it.  Also opens on "Cancel".
+  property var backConfirmDev: null
+  onBackConfirmDevChanged: if (backConfirmDev) backConfirm.selectedIndex = 0
+  readonly property bool confirmOpen: stopConfirmOpen || backConfirmDev !== null
+  function cancelConfirm() {
+    stopConfirmOpen = false
+    backConfirmDev = null
+  }
+  function confirmSelected() {
+    var dlg = stopConfirmOpen ? stopConfirm : backConfirm
+    if (dlg.selectedIndex === 0) { cancelConfirm(); return }
+    if (stopConfirmOpen) { stopWindows(); return }
+    var d = backConfirmDev
+    backConfirmDev = null
+    takeBackNow(d)
+  }
   // The last refused request, shown under the hero for a moment.
   property string lastError: ""
 
@@ -161,7 +179,16 @@ Panel {
     request({ cmd: "attach", key: d.key, name: d.name })
   }
 
+  // In use in Windows (not merely assigned, or not plugged in): ask first.
   function takeBack(d) {
+    if (!d) return
+    if (d.present === true && String(d.status) === "attached" && root.pending[d.key] === undefined) {
+      root.backConfirmDev = d
+      return
+    }
+    takeBackNow(d)
+  }
+  function takeBackNow(d) {
     if (!d) return
     setPending(d.key, "detach")
     request({ cmd: "detach", key: d.key })
@@ -284,6 +311,7 @@ Panel {
   }
   onOpenedChanged: {
     stopConfirmOpen = false
+    backConfirmDev = null
     if (opened) {
       selectedIndex = 0
       cursorActive = false
@@ -575,8 +603,9 @@ Panel {
       anchors.fill: parent
       // While the shutdown question is up, the keys belong to it.
       onMoveRequested: function(dx, dy) {
-        if (root.stopConfirmOpen) {
-          if (dx !== 0) stopConfirm.selectedIndex = stopConfirm.selectedIndex === 0 ? 1 : 0
+        if (root.confirmOpen) {
+          var dlg = root.stopConfirmOpen ? stopConfirm : backConfirm
+          if (dx !== 0) dlg.selectedIndex = dlg.selectedIndex === 0 ? 1 : 0
           return
         }
         if (!root.cursorActive) { root.cursorActive = true; return }
@@ -585,24 +614,27 @@ Panel {
         else if (dx < 0) root.actionFocused = false
       }
       onActivateRequested: {
-        if (root.stopConfirmOpen) {
-          if (stopConfirm.selectedIndex === 0) root.stopConfirmOpen = false
-          else root.stopWindows()
+        if (root.confirmOpen) {
+          root.confirmSelected()
           return
         }
         if (root.cursorActive) root.activateCursor()
       }
       onCloseRequested: {
-        if (root.stopConfirmOpen) root.stopConfirmOpen = false
+        if (root.confirmOpen) root.cancelConfirm()
         else root.close()
       }
       onTabRequested: function(direction) {
-        if (root.stopConfirmOpen) { stopConfirm.selectedIndex = stopConfirm.selectedIndex === 0 ? 1 : 0; return }
+        if (root.confirmOpen) {
+          var dlg = root.stopConfirmOpen ? stopConfirm : backConfirm
+          dlg.selectedIndex = dlg.selectedIndex === 0 ? 1 : 0
+          return
+        }
         root.switchPanel(direction)
       }
-      onDeleteRequested: if (root.cursorActive && !root.stopConfirmOpen) root.deleteSelected()
+      onDeleteRequested: if (root.cursorActive && !root.confirmOpen) root.deleteSelected()
       onTextKey: function(t) {
-        if (root.stopConfirmOpen) return
+        if (root.confirmOpen) return
         if ((t === "s" || t === "S") && root.canLaunch) root.launchWindows()
         if (t === "p" || t === "P") root.togglePower()
         if (t === "a" || t === "A") root.toggleAutostart()
@@ -623,6 +655,25 @@ Panel {
         fontFamily: root.fontFamily
         onCanceled: root.stopConfirmOpen = false
         onConfirmed: root.stopWindows()
+      }
+
+      // "Take it back?" -- a click on a device that is in use in Windows.
+      ConfirmDialog {
+        id: backConfirm
+        anchors.fill: parent
+        z: 10
+        opened: root.backConfirmDev !== null
+        message: "Take " + (root.backConfirmDev ? (root.backConfirmDev.name || "this device") : "this device")
+          + " back from Windows? A firmware update or a diagnosis running there stops."
+        confirmText: "Take back"
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        onCanceled: root.backConfirmDev = null
+        onConfirmed: {
+          var d = root.backConfirmDev
+          root.backConfirmDev = null
+          root.takeBackNow(d)
+        }
       }
 
       Column {

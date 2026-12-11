@@ -93,6 +93,11 @@ toggle. Below, two lists: **In Windows** and **On this machine**.
 | `a` | start Windows at boot: on / off |
 | `r` | ask the helper for a fresh state |
 
+A device that is in use in Windows asks before it comes back: *Take it back
+from Windows?* opens on *Cancel*, like the shutdown question. Pulling the bike
+interface out of the VM halfway through a firmware update is the one click
+you do not want to make by accident.
+
 The switch and the toggle go through the helper, so none of it asks for a
 password. Shutting down is Omarchy's own `docker compose down`: Windows gets
 an ACPI power-off and up to two minutes to finish. The question opens on
@@ -226,9 +231,17 @@ through. Two honest notes:
   mid-flash. Winplug will not do it for you either: assignments survive
   everything except your click.
 - Some flashers restart the device into a bootloader that shows up with a
-  *different* vendor:product id. While it is in that mode it appears in the
-  list as a new device; send that one to Windows too, once, and from then on
-  both ids follow the device through every flash.
+  *different* vendor:product id. When a device leaves a port while it is in
+  Windows and a new id turns up on that same port within 20 seconds, Winplug
+  sends the new one to Windows straight away and keeps it assigned, so both
+  ids follow the device through every flash. Keyboards, mice, USB sticks,
+  cameras and the Bluetooth radio never follow. Set `follow_port = false` in
+  `/etc/winplug/winplug.conf` to turn it off.
+- While a device is in Windows the laptop does not sleep, and closing the lid
+  does not suspend it. A suspend cuts USB power, and a flash that loses power
+  halfway can leave the part dead. The block ends 30 seconds after the last
+  device leaves Windows; `winplug status` says when it is on. Set
+  `inhibit_sleep = false` to turn it off.
 - USB *mass storage* can be handled either way; for a plain file exchange the
   `~/Windows` shared folder is simpler. And dockur's warning stands: never have
   a USB drive attached while Windows Setup is still running.
