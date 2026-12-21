@@ -905,8 +905,8 @@ Panel {
     }
     readonly property bool trouble: String(dev.status) === "no-access" || String(dev.status) === "error"
     readonly property bool absent: dev.present === false
-    readonly property bool internal: dev.tags && (dev.tags.indexOf("bluetooth radio") >= 0 || dev.tags.indexOf("camera") >= 0)
-    readonly property string actionTooltip: windowsSide ? "Take back to Linux" : (internal ? "Send to Windows (this is part of the laptop)" : "Send to Windows")
+    readonly property bool internal: dev.tags && (dev.tags.indexOf("bluetooth radio") >= 0 || dev.tags.indexOf("camera") >= 0 || dev.tags.indexOf("built in") >= 0)
+    readonly property string actionTooltip: windowsSide ? "Take back to Linux" : (internal ? "Send to Windows (this is part of the machine)" : "Send to Windows")
 
     hasCursor: rowSelected && !root.actionFocused
     current: windowsSide && String(dev.status) === "attached"

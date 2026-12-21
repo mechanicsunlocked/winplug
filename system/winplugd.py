@@ -298,6 +298,7 @@ def _usb_entry(sysfs, name):
         "product": product,
         "serial": serial,
         "speed": _read(d + "/speed"),
+        "removable": _read(d + "/removable"),
         "bus": busnum,
         "dev": devnum,
         "node": "%s/%03d/%03d" % (USB_DEV_DIR, busnum, devnum),
@@ -321,13 +322,18 @@ def display_name(d):
     return prod or man or "USB device %s" % d["key"]
 
 
-# Devices that are part of the laptop rather than something plugged into it.
+# Devices that are part of the machine rather than something plugged into it.
 # They are still listed -- passing the Bluetooth radio through is how a later
 # version does Bluetooth -- but the panel marks them so they are not sent over
 # by accident.
 def tags_for(d):
     tags = []
     drivers = set(d["drivers"])
+    if d.get("removable") == "fixed":
+        # The firmware says this port has no connector: a device on the
+        # board (a server's management controller shows up as a keyboard, a
+        # mouse and a network card this way).
+        tags.append("built in")
     if "btusb" in drivers:
         tags.append("bluetooth radio")
     if "uvcvideo" in drivers:
@@ -905,6 +911,7 @@ class Daemon:
         self.inhibitor = None
         self.inhibit_until = 0.0
         self.inhibit_retry_at = 0.0
+        self.last_in_windows = []    # names, for the grace time after they left
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -1201,6 +1208,15 @@ class Daemon:
                 return reply(False, "Windows VM is not installed (omarchy windows vm install)")
             if kind == "up" and self.vm.status == "running":
                 return reply(True, already=True)
+            if kind == "down" and req.get("unless_devices"):
+                # The stop that follows a closed session, not one a person
+                # asked for.  A window closed by accident must not shut
+                # Windows down under a firmware flash: with a device in
+                # there (or out of it for a moment, see the grace time),
+                # Windows stays up and the caller is told why.
+                held = self.held_in_windows(time.monotonic())
+                if held:
+                    return reply(True, kept=True, devices=held)
             err = self.start_job(kind, c, rid)
             if err:
                 reply(False, err)
@@ -1447,13 +1463,12 @@ class Daemon:
         device is in Windows (or on its way back in after a restart), and for
         INHIBIT_GRACE_SECONDS after.  Released as soon as that is over, so a
         laptop with nothing in Windows sleeps as it always did."""
+        names = self.in_windows()
+        if names:
+            self.inhibit_until = now + INHIBIT_GRACE_SECONDS
+            self.last_in_windows = names
         if not self.inhibit_enabled:
             return
-        present = self.present or {}
-        want = self.vm.running and any(self.status.get(k) in ("attached", "attaching")
-                                       for k in self.store.assigned if k in present)
-        if want:
-            self.inhibit_until = now + INHIBIT_GRACE_SECONDS
         hold = now < self.inhibit_until
         p = self.inhibitor
         if p is not None and p.poll() is not None:
@@ -1474,6 +1489,25 @@ class Daemon:
         elif not hold and p is not None:
             self.release_inhibit()
             log.info("sleep allowed again: no USB device in Windows")
+
+    def in_windows(self):
+        """Names of the devices that are in Windows now, or on their way in."""
+        if not self.vm.running:
+            return []
+        present = self.present or {}
+        return [str(self.store.assigned[k].get("name") or k) for k in self.store.assigned
+                if k in present and self.status.get(k) in ("attached", "attaching")]
+
+    def held_in_windows(self, now):
+        """The same, with the grace time: a device that left Windows less
+        than INHIBIT_GRACE_SECONDS ago (a restart into its bootloader) still
+        counts, under the name it had."""
+        names = self.in_windows()
+        if names:
+            return names
+        if self.vm.running and now < self.inhibit_until:
+            return list(self.last_in_windows)
+        return []
 
     def release_inhibit(self):
         p, self.inhibitor = self.inhibitor, None

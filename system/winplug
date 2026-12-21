@@ -28,6 +28,7 @@ or a unique part of the name.  --json on any command prints the raw state.
 import fcntl
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -351,15 +352,30 @@ def acquire_launch_lock():
     return fd
 
 
-def hypr_window_titles():
-    """Titles of the windows Hyprland has open; [] where there is no Hyprland."""
+def hypr_clients():
+    """The windows Hyprland has open, as it describes them; [] where there
+    is no Hyprland."""
     if not shutil.which("hyprctl"):
         return []
     try:
         out = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=5).stdout
-        return [str(c.get("title", "")) for c in json.loads(out) if isinstance(c, dict)]
+        return [c for c in json.loads(out) if isinstance(c, dict)]
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return []
+
+
+def hypr_window_titles():
+    """Titles of the windows Hyprland has open; [] where there is no Hyprland."""
+    return [str(c.get("title", "")) for c in hypr_clients()]
+
+
+def rdp_window_address():
+    """Hyprland's address of the Windows window, or None."""
+    for c in hypr_clients():
+        address = str(c.get("address", ""))
+        if c.get("title") == RDP_TITLE and re.fullmatch(r"0x[0-9a-fA-F]+", address):
+            return address
+    return None
 
 
 def rdp_window_open():
@@ -390,14 +406,25 @@ def rdp_window_open():
 
 
 def focus_rdp_window():
-    """Raise the existing Windows window (Hyprland; a no-op elsewhere)."""
-    if not shutil.which("hyprctl"):
-        return
-    try:
-        subprocess.run(["hyprctl", "dispatch", "focuswindow", "title:" + RDP_TITLE],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-    except OSError:
-        pass
+    """Bring the existing Windows window to the front, workspace and all.
+    True when Hyprland did it; False elsewhere, or when it would not.
+
+    Hyprland with a Lua config (0.57, Omarchy 4.6) takes a dispatcher as a
+    Lua call and refuses the classic "focuswindow ..." form; an older one
+    knows only the classic form.  Both answer "ok" when they did it."""
+    address = rdp_window_address()
+    if not address:
+        return False
+    for dispatch in (['hl.dsp.focus({ window = "address:%s" })' % address],
+                     ["focuswindow", "address:" + address]):
+        try:
+            r = subprocess.run(["hyprctl", "dispatch"] + dispatch,
+                               capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0 and r.stdout.strip() == "ok":
+            return True
+    return False
 
 
 def rdp_answers(timeout=2.0):
@@ -603,12 +630,16 @@ def cmd_launch(args):
     # Single-session: never open a second window onto the same VM.
     if connect:
         if rdp_window_open():
-            focus_rdp_window()
-            print("Windows is already open; brought it to the front.")
+            if focus_rdp_window():
+                print("Windows is already open; brought it to the front.")
+            else:
+                # Say so: from the app entry there is no terminal, and a
+                # launch that does nothing at all looks like a broken one.
+                say("Windows is already open", "its window is on another workspace")
             return 0
         if acquire_launch_lock() is None:
-            focus_rdp_window()
-            print("Windows is already being opened.")
+            if not focus_rdp_window():
+                say("Windows is already being opened", "the window comes when Windows answers")
             return 0
 
     if vm["status"] == "stopping":
@@ -669,11 +700,21 @@ def cmd_launch(args):
     if keep:
         print("Windows keeps running%s." % (" (autostart is on)" if vm.get("autostart") and not force_stop else ""))
         return 0
+    # Closing the window is not "shut Windows down" while a device is in
+    # there: the helper refuses this stop then, and Windows (with whatever
+    # is being flashed through it) carries on.
     say("Stopping Windows", notify=False)
-    r = req(timeout=None, cmd="vm_down")
+    r = req(timeout=None, cmd="vm_down", unless_devices=True)
     if not r.get("ok"):
         say("Could not stop Windows", r.get("error", "unknown error"), "critical", notify=True)
         return 1
+    if r.get("kept"):
+        names = [str(n) for n in (r.get("devices") or [])]
+        what = names[0] if len(names) == 1 else "%d USB devices" % len(names)
+        say("Windows keeps running",
+            "%s %s in Windows. Take %s back first, or shut Windows down with the power switch."
+            % (what, "is" if len(names) == 1 else "are", "it" if len(names) == 1 else "them"), notify=True)
+        return 0
     print("Windows stopped.")
     return 0
 

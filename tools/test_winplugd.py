@@ -950,6 +950,67 @@ class Launcher(unittest.TestCase):
             self.assertIsNotNone(first.poll(), "the inhibitor process is gone")
             self.assertFalse(dm.state_message()["vm"]["sleep_blocked"])
 
+    def test_a_closed_session_does_not_stop_windows_under_a_device(self):
+        # `winplug launch` stops Windows when its window closes.  With a
+        # device in Windows that stop is refused (the window may have been
+        # closed by accident, half way through a flash); a stop somebody
+        # asked for (the power switch, `winplug vm stop`) is not.
+        with tempfile.TemporaryDirectory() as d:
+            dm, q = self.replug_rig(d, drivers=())
+            cfg = dm.cfg
+            cfg.uid = os.getuid(); cfg.vm_runner = "direct"; cfg.vm_tool = "/usr/bin/true"
+            dm.launcher_ok = True
+            dm.inhibit_enabled = False      # the guard does not depend on the sleep block
+            c, peer = self.client(dm)
+            now = time.monotonic()
+            dm.reconcile(); dm.reconcile(); dm.update_inhibit(now)
+            self.assertEqual(dm.status["1609:3a04"], "attached")
+            dm._handle(c, {"cmd": "vm_down", "id": 1, "unless_devices": True})
+            self.assertIsNone(dm.job, "no stop was started")
+            r = self.replies(peer)
+            self.assertEqual([(m["ok"], m.get("kept"), m.get("devices")) for m in r], [(True, True, ["stick"])])
+            # The device restarts (gone for a moment): still not a time to stop.
+            shutil.rmtree(os.path.join(cfg.sysfs, "3-3"))
+            dm.udev_kick = True; dm.reconcile(); dm.update_inhibit(now + 1)
+            self.assertEqual(dm.held_in_windows(now + 2), ["stick"])
+            self.assertEqual(dm.held_in_windows(now + 2 + w.INHIBIT_GRACE_SECONDS), [])
+            # Asked for outright, Windows stops, device or not.
+            self.plug(cfg, 9, ())
+            dm.udev_kick = True; dm.reconcile(); dm.update_inhibit(now + 3)
+            dm._handle(c, {"cmd": "vm_down", "id": 2})
+            self.assertIsNotNone(dm.job)
+            dm.job["thread"].join(10)
+            dm.finish_job()
+            self.assertEqual([(m["ok"], m["id"], m.get("kept")) for m in self.replies(peer)], [(True, 2, None)])
+
+    def test_nothing_in_windows_and_the_closed_session_stops_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            dm, q = self.replug_rig(d, drivers=())
+            cfg = dm.cfg
+            cfg.uid = os.getuid(); cfg.vm_runner = "direct"; cfg.vm_tool = "/usr/bin/true"
+            dm.launcher_ok = True
+            dm.store.assigned.clear()
+            c, peer = self.client(dm)
+            dm.reconcile(); dm.update_inhibit(time.monotonic())
+            dm._handle(c, {"cmd": "vm_down", "id": 1, "unless_devices": True})
+            self.assertIsNotNone(dm.job)
+            dm.job["thread"].join(10)
+            dm.finish_job()
+            self.assertEqual([(m["ok"], m.get("kept")) for m in self.replies(peer)], [(True, None)])
+
+    def test_a_device_on_a_port_without_a_connector_is_marked_built_in(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg, dm = self.daemon(d)
+            cfg.sysfs = os.path.join(d, "sys")
+            self.plug(cfg, 9, ())
+            self.assertNotIn("built in", w.enumerate_usb(cfg.sysfs)["1609:3a04"]["tags"])
+            with open(os.path.join(cfg.sysfs, "3-3", "removable"), "w") as f:
+                f.write("fixed\n")
+            self.assertIn("built in", w.enumerate_usb(cfg.sysfs)["1609:3a04"]["tags"])
+            with open(os.path.join(cfg.sysfs, "3-3", "removable"), "w") as f:
+                f.write("removable\n")
+            self.assertNotIn("built in", w.enumerate_usb(cfg.sysfs)["1609:3a04"]["tags"])
+
     def test_no_sleep_block_without_root_or_when_switched_off(self):
         with tempfile.TemporaryDirectory() as d:
             os.environ.pop("WINPLUG_INHIBIT_CMD", None)
@@ -1255,6 +1316,139 @@ class Rdp(unittest.TestCase):
         self.assertEqual(req[:4], b"\x03\x00\x00\x13")          # TPKT, length 19
         self.assertEqual(req[4], 14); self.assertEqual(req[5], 0xE0)   # X.224 CR
         self.assertEqual(req[11], 1)                            # RDP_NEG_REQ
+
+class LaunchEnd(unittest.TestCase):
+    def launch(self, down_reply, autostart=False, args=()):
+        """Run `winplug launch` over a session the person closes; returns
+        (exit code, requests sent to the helper, notifications)."""
+        sent, said = [], []
+        for name in ("vm_now", "rdp_window_open", "acquire_launch_lock", "wait_rdp", "read_credentials",
+                     "run_sessions", "req", "send_notification"):
+            self.addCleanup(setattr, cli, name, getattr(cli, name))
+        cli.vm_now = lambda patience=0.0: {"installed": True, "launcher": True, "status": "running",
+                                           "autostart": autostart, "message": "Windows is running"}
+        cli.rdp_window_open = lambda: False
+        cli.acquire_launch_lock = lambda: -1
+        cli.wait_rdp = lambda timeout, every=1.0, tick=None: True
+        cli.read_credentials = lambda: ("u", "p")
+        cli.run_sessions = lambda user, password, say: "user"
+        def req(timeout=5.0, **kw):
+            sent.append(kw)
+            return down_reply
+        cli.req = req
+        cli.send_notification = lambda headline, body="", urgency="normal": said.append((headline, body))
+        with open(os.devnull, "w") as null:
+            out, err = sys.stdout, sys.stderr
+            sys.stdout = sys.stderr = null
+            try:
+                rc = cli.cmd_launch(list(args))
+            finally:
+                sys.stdout, sys.stderr = out, err
+        return rc, sent, said
+
+    def test_the_stop_after_a_session_is_one_the_helper_may_refuse(self):
+        rc, sent, said = self.launch({"ok": True})
+        self.assertEqual((rc, sent), (0, [{"cmd": "vm_down", "unless_devices": True}]))
+        self.assertEqual(said, [])
+
+    def test_a_device_in_windows_keeps_it_running_and_says_so(self):
+        rc, sent, said = self.launch({"ok": True, "kept": True, "devices": ["SM-PCE02"]})
+        self.assertEqual(rc, 0)
+        self.assertEqual(said[-1][0], "Windows keeps running")
+        self.assertIn("SM-PCE02 is in Windows", said[-1][1])
+        rc, sent, said = self.launch({"ok": True, "kept": True, "devices": ["a", "b"]})
+        self.assertIn("2 USB devices are in Windows", said[-1][1])
+
+    def test_autostart_never_asks_for_a_stop(self):
+        rc, sent, said = self.launch({"ok": True}, autostart=True)
+        self.assertEqual((rc, sent), (0, []))
+
+
+class SecondLaunch(unittest.TestCase):
+    """Windows is open already and the person opens it again: the window
+    comes to the front, on any Hyprland, and a launch that could not do
+    that says so instead of doing nothing."""
+
+    ADDRESS = "0x5615f06219f0"
+
+    def hyprland(self, lua):
+        """A stand-in hyprctl: one Windows window; takes Lua dispatchers
+        (0.57 with a Lua config) or only the classic ones."""
+        calls = []
+        self.addCleanup(setattr, cli.subprocess, "run", cli.subprocess.run)
+        self.addCleanup(setattr, cli.shutil, "which", cli.shutil.which)
+        cli.shutil.which = lambda name: "/usr/bin/" + name
+        def fake_run(argv, **kw):
+            calls.append(argv)
+            if argv[:3] == ["hyprctl", "clients", "-j"]:
+                out = json.dumps([{"title": "foot", "address": "0x1"},
+                                  {"title": cli.RDP_TITLE, "address": self.ADDRESS}])
+                return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+            if argv[:2] == ["hyprctl", "dispatch"]:
+                is_lua = argv[2].startswith("hl.")
+                if is_lua == lua:
+                    return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+                if lua:     # what 0.57 answers to the classic form
+                    return subprocess.CompletedProcess(argv, 7, stdout="error: 3 ')' expected near 'title'\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="Invalid dispatcher\n", stderr="")
+            raise AssertionError("unexpected command: %r" % (argv,))
+        cli.subprocess.run = fake_run
+        return calls
+
+    def test_the_window_comes_to_the_front_on_a_lua_hyprland(self):
+        calls = self.hyprland(lua=True)
+        self.assertTrue(cli.focus_rdp_window())
+        self.assertEqual(calls[-1], ["hyprctl", "dispatch",
+                                     'hl.dsp.focus({ window = "address:%s" })' % self.ADDRESS])
+
+    def test_the_window_comes_to_the_front_on_a_classic_hyprland(self):
+        calls = self.hyprland(lua=False)
+        self.assertTrue(cli.focus_rdp_window())
+        self.assertEqual(calls[-1], ["hyprctl", "dispatch", "focuswindow", "address:" + self.ADDRESS])
+
+    def test_no_window_and_no_hyprland_are_not_a_focus(self):
+        self.addCleanup(setattr, cli, "hypr_clients", cli.hypr_clients)
+        cli.hypr_clients = lambda: [{"title": "foot", "address": "0x1"}]
+        self.assertFalse(cli.focus_rdp_window())
+        cli.hypr_clients = lambda: [{"title": cli.RDP_TITLE, "address": '0x1" }) os.exit('}]
+        self.assertFalse(cli.focus_rdp_window())            # never into a Lua call
+        cli.hypr_clients = lambda: []
+        self.assertFalse(cli.focus_rdp_window())
+
+    def launch(self, focused, lock=-1):
+        said = []
+        for name in ("vm_now", "rdp_window_open", "focus_rdp_window", "acquire_launch_lock",
+                     "send_notification", "req"):
+            self.addCleanup(setattr, cli, name, getattr(cli, name))
+        cli.vm_now = lambda patience=0.0: {"installed": True, "launcher": True, "status": "running",
+                                           "autostart": False, "message": "Windows is running"}
+        cli.rdp_window_open = lambda: lock == -1
+        cli.focus_rdp_window = lambda: focused
+        cli.acquire_launch_lock = lambda: lock
+        cli.req = lambda timeout=5.0, **kw: self.fail("a second launch must not talk to the helper")
+        cli.send_notification = lambda headline, body="", urgency="normal": said.append((headline, body))
+        with open(os.devnull, "w") as null:
+            out, err = sys.stdout, sys.stderr
+            sys.stdout = sys.stderr = null
+            try:
+                rc = cli.cmd_launch([])
+            finally:
+                sys.stdout, sys.stderr = out, err
+        return rc, said
+
+    def test_a_second_launch_that_raised_the_window_is_quiet(self):
+        self.assertEqual(self.launch(focused=True), (0, []))
+
+    def test_a_second_launch_that_could_not_raise_the_window_says_so(self):
+        rc, said = self.launch(focused=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(said, [("Windows is already open", "its window is on another workspace")])
+
+    def test_a_launch_during_another_launch_says_so(self):
+        rc, said = self.launch(focused=False, lock=None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(said[0][0], "Windows is already being opened")
+
 
 class SingleSession(unittest.TestCase):
     def test_launch_lock_is_single_holder(self):

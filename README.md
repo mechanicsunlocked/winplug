@@ -126,8 +126,8 @@ winplug vm start|stop     # without opening a session
 winplug autostart on|off  # start Windows at boot
 ```
 
-Devices that are part of the laptop (the Bluetooth radio, the camera) are
-listed too, marked as such. Passing the Bluetooth radio through is one way to
+Devices that are part of the machine (the Bluetooth radio, the camera, a
+server's management keyboard and mouse) are listed too, marked as such. Passing the Bluetooth radio through is one way to
 get Bluetooth devices into Windows; that will be a proper feature later.
 
 ---
@@ -137,7 +137,10 @@ get Bluetooth devices into Windows; that will be a proper feature later.
 "Windows" in the app launcher, the button in the panel and `winplug launch`
 all do the same thing: start Windows if it is off, wait until it answers on
 RDP, open the session. Close the session and Windows shuts down, unless
-autostart is on or you passed `--keep-alive`.
+autostart is on, you passed `--keep-alive`, or a USB device is in Windows.
+In that last case Windows keeps running and a notification says which device
+holds it: a window closed by accident must not end a firmware flash. Take the
+device back, or use the power switch, when you do want Windows off.
 
 Only one session at a time. Windows (a client edition) allows one interactive
 session per account, so a second RDP connection as the same user is refused
@@ -252,7 +255,7 @@ through. Two honest notes:
 |---|---|---|
 | USB 2.0 devices, hot replug | works | Left assigned, unplugged and plugged back in while Windows runs: it comes back in the VM by itself. |
 | Ross-Tech VCDS HEX-NET | works | Over USB. |
-| Shimano SM-PCE02 (E-TUBE PROJECT) | to test | |
+| Shimano SM-PCE02 (E-TUBE PROJECT) | device works | Windows shows the interface and keeps it through a Windows restart. E-TUBE PROJECT Professional V5 itself does not start in the VM yet (error 0xc0000142 at start). |
 | Bosch eBike, USB-C on the main unit (DiagnosticTool 3) | to test | Newer bikes. |
 | Bosch eBike, Mini-USB to USB-A adapter (DiagnosticTool 3) | to test | Older bikes. |
 
