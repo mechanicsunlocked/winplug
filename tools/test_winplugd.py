@@ -1255,7 +1255,7 @@ class Rdp(unittest.TestCase):
         cli.run_rdp = lambda u, p: codes.pop(0)
         cli.rdp_answers = lambda timeout=2.0: answers
         cli.vm_now = lambda patience=0.0: {"status": status, "message": status}
-        cli.wait_rdp = lambda timeout, every=1.0, tick=None: answers
+        cli.wait_rdp = lambda timeout, every=1.0, tick=None, give_up=None: answers
         cli._sleep = lambda s: None
         say = lambda headline, body="", urgency="normal", notify=None: said.append((headline, notify))
         why = cli.run_sessions("u", "p", say)
@@ -1294,6 +1294,27 @@ class Rdp(unittest.TestCase):
     def test_windows_that_does_not_come_back_is_gone(self):
         self.assertEqual(self.sessions([1], answers=False, status="off")[0], "gone")
 
+    def test_windows_stopped_under_a_launch_is_gone_without_a_bubble(self):
+        # The bar switch stops Windows while the client is connecting: the
+        # client dies with "no session" (131).  No retry, no critical bubble.
+        for status in ("off", "stopping"):
+            why, said, n = self.sessions([131, 131, 131], answers=False, status=status)
+            self.assertEqual((why, n, said), ("gone", 1, []))
+        # A running Windows that does not answer is still reported.
+        why, said, n = self.sessions([131], answers=False, status="running")
+        self.assertEqual(why, "unreachable")
+        self.assertEqual(said[-1][0], "Windows stopped answering")
+
+    def test_wait_rdp_gives_up_when_windows_is_stopped(self):
+        for name in ("rdp_answers", "_sleep"):
+            self.addCleanup(setattr, cli, name, getattr(cli, name))
+        self.addCleanup(setattr, cli.time, "sleep", cli.time.sleep)
+        cli.time.sleep = lambda s: None
+        cli.rdp_answers = lambda timeout=2.0: False
+        asked = []
+        self.assertFalse(cli.wait_rdp(300, give_up=lambda: asked.append(1) or True))
+        self.assertEqual(len(asked), 1)
+
     def test_rdp_answers_only_for_a_real_listener(self):
         srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(2)
         cli.RDP_HOST, cli.RDP_PORT = "127.0.0.1", srv.getsockname()[1]
@@ -1329,7 +1350,7 @@ class LaunchEnd(unittest.TestCase):
                                            "autostart": autostart, "message": "Windows is running"}
         cli.rdp_window_open = lambda: False
         cli.acquire_launch_lock = lambda: -1
-        cli.wait_rdp = lambda timeout, every=1.0, tick=None: True
+        cli.wait_rdp = lambda timeout, every=1.0, tick=None, give_up=None: True
         cli.read_credentials = lambda: ("u", "p")
         cli.run_sessions = lambda user, password, say: "user"
         def req(timeout=5.0, **kw):

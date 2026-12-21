@@ -444,13 +444,27 @@ def rdp_answers(timeout=2.0):
     return len(data) >= 6 and data[0] == 3 and data[5] == 0xD0
 
 
-def wait_rdp(timeout, every=1.0, tick=None):
+def vm_is_down():
+    """True when Windows is off or on its way there: stopped from the bar or
+    with `winplug vm stop` while a launch was still waiting for it.  Nothing
+    will answer then, and that is not a fault to report."""
+    try:
+        return vm_now(patience=30)["status"] in ("off", "stopping", "not-installed")
+    except HelperClosed:
+        return False
+
+
+def wait_rdp(timeout, every=1.0, tick=None, give_up=None):
+    """Wait for RDP to answer.  `give_up` is asked every few tries; when it
+    says so the wait ends early (False), as there is nothing to wait for."""
     deadline = time.monotonic() + timeout
     n = 0
     while time.monotonic() < deadline:
         if rdp_answers():
             return True
         n += 1
+        if give_up and n % 3 == 0 and give_up():
+            return False
         if tick:
             tick(n, int(deadline - time.monotonic()))
         time.sleep(every)
@@ -504,6 +518,11 @@ def run_sessions(user, password, say):
         if who == "user":
             return "user"
         if who == "nobody":
+            # No session: first see whether Windows was stopped under us (the
+            # bar switch, `winplug vm stop`).  That is the person's doing, so
+            # no retries and no "stopped answering" bubble a minute later.
+            if vm_is_down():
+                return "gone"
             failures += 1
             if failures > 4:
                 say("Could not connect to Windows",
@@ -512,7 +531,9 @@ def run_sessions(user, password, say):
                 return "unreachable"
             say("Connection failed", "xfreerdp3 exit code %d; trying again" % rc)
             _sleep(3)
-            if not wait_rdp(90):
+            if not wait_rdp(90, give_up=vm_is_down):
+                if vm_is_down():
+                    return "gone"
                 say("Windows stopped answering", "it is left running", "critical", notify=True)
                 return "unreachable"
             continue
@@ -676,7 +697,11 @@ def cmd_launch(args):
     def tick(n, left):
         if n % 30 == 0:
             say("Still waiting for Windows to answer", "%d s left" % left, notify=False)
-    if not wait_rdp(START_TIMEOUT, tick=tick):
+    if not wait_rdp(START_TIMEOUT, tick=tick, give_up=vm_is_down):
+        if vm_is_down():
+            # Stopped while we waited: nothing to open and nothing to report.
+            print("Windows was stopped before it answered.")
+            return 0
         say("Windows is not answering",
             "no RDP answer in %d minutes; it is left running, see http://127.0.0.1:8006 and try again"
             % (START_TIMEOUT // 60), "critical", notify=True)
