@@ -1305,6 +1305,18 @@ class Rdp(unittest.TestCase):
         self.assertEqual(why, "unreachable")
         self.assertEqual(said[-1][0], "Windows stopped answering")
 
+    def test_a_restart_from_inside_reconnects_without_a_bubble(self):
+        # Windows restarts (an update): the session ends, the first two
+        # tries find the port but no session (131), the third works and the
+        # person closes it later.  The only bubble is the one that says
+        # Windows closed the session; the failed tries stay quiet.
+        why, said, n = self.sessions([1, 131, 131, 0])
+        self.assertEqual((why, n), ("user", 4))
+        self.assertEqual([s for s in said if s[0] == "Connection failed" and s[1] is not False], [])
+        # A third failure in a row is worth a word.
+        why, said, n = self.sessions([131, 131, 131, 0])
+        self.assertEqual([s[1] for s in said if s[0] == "Connection failed"], [False, False, None])
+
     def test_wait_rdp_gives_up_when_windows_is_stopped(self):
         for name in ("rdp_answers", "_sleep"):
             self.addCleanup(setattr, cli, name, getattr(cli, name))

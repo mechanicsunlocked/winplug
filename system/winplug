@@ -529,7 +529,12 @@ def run_sessions(user, password, say):
                     "xfreerdp3 exit code %d after %d tries; Windows is left running" % (rc, failures),
                     "critical", notify=True)
                 return "unreachable"
-            say("Connection failed", "xfreerdp3 exit code %d; trying again" % rc)
+            # Windows answers on the RDP port a little before it lets anyone
+            # in: after a restart from inside (an update), the first try or
+            # two fail and the next one works.  No bubble for those; one from
+            # the third failure on, and the critical one when it gives up.
+            say("Connection failed", "xfreerdp3 exit code %d; trying again" % rc,
+                notify=None if failures >= 3 else False)
             _sleep(3)
             if not wait_rdp(90, give_up=vm_is_down):
                 if vm_is_down():
