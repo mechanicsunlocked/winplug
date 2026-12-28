@@ -96,12 +96,17 @@ AUTOSTART_BOOT_WINDOW = 15 * 60
 # another vendor:product id that turns up on that same port this soon after,
 # are taken to be one device restarting: a flasher that reboots its target, or
 # the interface itself, into a bootloader.  The newcomer goes to Windows at
-# once, because the tool in there is waiting for it.
-FOLLOW_SECONDS = 20.0
+# once, because the tool in there is waiting for it.  The default, and the
+# `follow_seconds` setting: a Bosch eBike display took 16 s to come back as
+# its update-mode id in the first real flash through Winplug, too near the
+# 20 s this was before.
+FOLLOW_SECONDS = 60.0
 # While a device is in Windows, the laptop may not sleep (and closing the lid
 # does not suspend it): sleep cuts USB power, and a firmware flash that loses
 # power half way can leave the part dead.  The block outlasts the device by
-# this long, so the moment a device restarts does not open a gap.
+# this long, so the moment a device restarts does not open a gap.  A device
+# that left its port by itself is waited for as long as the port is followed
+# (follow_seconds), if that is longer.
 INHIBIT_GRACE_SECONDS = 30.0
 INHIBIT_WHAT = "sleep:idle:handle-lid-switch"
 
@@ -152,6 +157,7 @@ class Config:
             "autostart_delay": "15",
             "inhibit_sleep": "true",
             "follow_port": "true",
+            "follow_seconds": "%g" % FOLLOW_SECONDS,
         }})
         if os.path.exists(path):
             cp.read(path)
@@ -171,6 +177,10 @@ class Config:
         self.autostart_delay = float(env("WINPLUG_AUTOSTART_DELAY", s["autostart_delay"]))
         self.inhibit_sleep = s.getboolean("inhibit_sleep") and not env("WINPLUG_NO_INHIBIT")
         self.follow_port = s.getboolean("follow_port")
+        try:
+            self.follow_seconds = min(max(float(s["follow_seconds"]), 1.0), 600.0)
+        except ValueError:
+            self.follow_seconds = FOLLOW_SECONDS
         # Test hooks.  None of these are read from the config file on purpose.
         self.sysfs = env("WINPLUG_SYSFS", "/sys/bus/usb/devices")
         self.monitor_override = env("WINPLUG_MONITOR")        # absolute HMP socket path
@@ -1533,7 +1543,7 @@ class Daemon:
     def follow_ports(self, present, now):
         """A device in Windows that restarts as another vendor:product (a
         bootloader, a flasher's second stage) comes back on the same port
-        within seconds, as a device nobody has assigned.  Assign it, so it goes
+        within a minute, as a device nobody has assigned.  Assign it, so it goes
         to Windows now and every time after: waiting for a click would let the
         tool in Windows time out half way through a flash."""
         assigned = self.store.assigned
@@ -1547,8 +1557,11 @@ class Daemon:
                     self.port_of[key] = dev["sysname"]
             elif key in self.port_of:
                 self.left_port[self.port_of.pop(key)] = (key, now)
+                # It may be half way through a flash: no sleep, and no stop
+                # of Windows under it, for as long as it is waited for.
+                self.inhibit_until = max(self.inhibit_until, now + self.cfg.follow_seconds)
         for port, (_, t) in list(self.left_port.items()):
-            if now - t > FOLLOW_SECONDS:
+            if now - t > self.cfg.follow_seconds:
                 del self.left_port[port]
         if not self.cfg.follow_port or not self.left_port:
             return

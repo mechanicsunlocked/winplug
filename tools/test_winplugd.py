@@ -869,7 +869,7 @@ class Launcher(unittest.TestCase):
             self.assertNotIn("0483:df11", dm.store.assigned)
         with tempfile.TemporaryDirectory() as d:
             dm, q = self.restart_rig(d)
-            dm.left_port["3-3"] = ("1609:3a04", time.monotonic() - w.FOLLOW_SECONDS - 1)
+            dm.left_port["3-3"] = ("1609:3a04", time.monotonic() - dm.cfg.follow_seconds - 1)
             self.plug_as(dm.cfg, "3-3", "0483", "df11", 11)                  # too late
             dm.udev_kick = True; dm.reconcile()
             self.assertNotIn("0483:df11", dm.store.assigned)
@@ -879,6 +879,28 @@ class Launcher(unittest.TestCase):
             self.plug_as(dm.cfg, "3-3", "0483", "df11", 11)
             dm.udev_kick = True; dm.reconcile()
             self.assertNotIn("0483:df11", dm.store.assigned)
+
+    def test_a_slow_restart_is_still_followed(self):
+        # Seen with a real flash: a Bosch eBike display (108c:0155) came back
+        # as its update-mode id 108c:0154 16 s after it left.  The limit was
+        # 20 s then; it is follow_seconds now, 60 s unless the config says so.
+        with tempfile.TemporaryDirectory() as d:
+            dm, q = self.restart_rig(d)
+            self.assertEqual(dm.cfg.follow_seconds, 60.0)
+            key, _ = dm.left_port["3-3"]
+            dm.left_port["3-3"] = (key, time.monotonic() - 45)               # 45 s ago
+            self.plug_as(dm.cfg, "3-3", "108c", "0154", 16, [("03", "00", "00", "usbhid")])
+            dm.udev_kick = True; dm.reconcile()
+            self.assertIn("108c:0154", dm.store.assigned)
+
+    def test_follow_seconds_comes_from_the_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg, dm = self.daemon(d, "[winplug]\nfollow_seconds = 5\n")
+            self.assertEqual(cfg.follow_seconds, 5.0)
+            cfg, dm = self.daemon(d, "[winplug]\nfollow_seconds = soon\n")
+            self.assertEqual(cfg.follow_seconds, w.FOLLOW_SECONDS, "a wrong value falls back to the default")
+            cfg, dm = self.daemon(d, "[winplug]\nfollow_seconds = 99999\n")
+            self.assertEqual(cfg.follow_seconds, 600.0, "and it has an upper limit")
 
     def test_a_device_taken_back_is_not_followed(self):
         with tempfile.TemporaryDirectory() as d:
@@ -945,7 +967,12 @@ class Launcher(unittest.TestCase):
             dm.udev_kick = True; dm.reconcile()
             dm.update_inhibit(now + 2)
             self.assertIs(dm.inhibitor, first, "one block, not one per tick")
+            # It left by itself, so it may be in a flash: the block stays for
+            # as long as its port is followed, not only for the grace time.
+            self.assertGreater(dm.cfg.follow_seconds, w.INHIBIT_GRACE_SECONDS)
             dm.update_inhibit(now + 2 + w.INHIBIT_GRACE_SECONDS)
+            self.assertIs(dm.inhibitor, first, "still blocked while the port is followed")
+            dm.update_inhibit(now + 2 + dm.cfg.follow_seconds)
             self.assertIsNone(dm.inhibitor)
             self.assertIsNotNone(first.poll(), "the inhibitor process is gone")
             self.assertFalse(dm.state_message()["vm"]["sleep_blocked"])
@@ -973,7 +1000,9 @@ class Launcher(unittest.TestCase):
             shutil.rmtree(os.path.join(cfg.sysfs, "3-3"))
             dm.udev_kick = True; dm.reconcile(); dm.update_inhibit(now + 1)
             self.assertEqual(dm.held_in_windows(now + 2), ["stick"])
-            self.assertEqual(dm.held_in_windows(now + 2 + w.INHIBIT_GRACE_SECONDS), [])
+            self.assertEqual(dm.held_in_windows(now + 2 + w.INHIBIT_GRACE_SECONDS), ["stick"],
+                             "a device that left by itself is waited for as long as its port is followed")
+            self.assertEqual(dm.held_in_windows(now + 2 + dm.cfg.follow_seconds), [])
             # Asked for outright, Windows stops, device or not.
             self.plug(cfg, 9, ())
             dm.udev_kick = True; dm.reconcile(); dm.update_inhibit(now + 3)

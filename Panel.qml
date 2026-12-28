@@ -120,6 +120,25 @@ Panel {
     return out
   }
 
+  // A click on a row is ignored for a moment after the rows moved (see
+  // ClickGuard.qml).  The status line counts: it makes a row taller, which
+  // moves the rows under it.
+  readonly property string rowOrder: {
+    var out = []
+    for (var i = 0; i < rows.length; i++)
+      out.push(rows[i].section + ":" + rows[i].dev.key + (statusText(rows[i].dev) !== "" ? "+" : ""))
+    return out.join(" ")
+  }
+  ClickGuard {
+    id: clickGuard
+    order: root.rowOrder
+  }
+  function clickDevice(d, backOnly) {
+    if (!clickGuard.allows()) return
+    if (backOnly) takeBack(d)
+    else toggleDevice(d)
+  }
+
   // The connection itself, with its retry and re-dial logic, lives in
   // HelperLink.qml (which tools/test-reconnect.sh exercises against a helper
   // that is stopped, killed and restarted).  The helper pushes the full
@@ -928,8 +947,8 @@ Panel {
         root.actionFocused = false
       }
       onClicked: function(mouse) {
-        if (mouse.button === Qt.RightButton) { if (row.windowsSide) root.takeBack(row.dev); return }
-        root.toggleDevice(row.dev)
+        if (mouse.button === Qt.RightButton) { if (row.windowsSide) root.clickDevice(row.dev, true); return }
+        root.clickDevice(row.dev, false)
       }
     }
 
@@ -1016,7 +1035,7 @@ Panel {
           root.selectedIndex = row.rowIndex
           root.actionFocused = true
         }
-        onClicked: root.toggleDevice(row.dev)
+        onClicked: root.clickDevice(row.dev, false)
       }
     }
   }

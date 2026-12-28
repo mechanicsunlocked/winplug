@@ -22,6 +22,9 @@ inhibit_sleep = true
 # A device in Windows that restarts with another vendor:product id on the
 # same port (a bootloader) goes to Windows too, without a click.
 follow_port = true
+# How long that port is watched after the device left it.  A Bosch eBike
+# display took 16 s to come back in its update mode.
+follow_seconds = 60
 # Omarchy's launcher.  The helper runs its privileged entry point for the
 # user above to start and stop Windows without a password prompt.  It must be
 # root-owned and writable by nobody else, or the helper will not touch it.
