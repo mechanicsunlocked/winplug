@@ -222,6 +222,8 @@ finish() {
     echo "# USB passthrough test: $name ($key)"
     echo
     sed 's/^/- /' "$out/env.txt"
+    guest=$(grep ' START ' "$out/windows-usb.log" 2>/dev/null | tail -n1 | tr -d '\r' | sed -n 's/.* os=\(.*\) build=\([0-9]*\).*/\1, build \2/p')
+    [[ -n $guest ]] && echo "- windows guest: $guest"
     echo
     echo "| Test | Result | What the witnesses showed |"
     echo "|---|---|---|"
@@ -232,6 +234,8 @@ finish() {
     echo "Witnesses: the Linux kernel (driver of the device in sysfs; \`usbfs\` = QEMU holds it) and Windows Plug and Play (a watcher script in the guest). T7 is the statement of the person at the machine."
     echo
     echo "Raw files beside this report: \`timeline.log\` (all sources, Linux clock), \`windows-usb.log\` (Windows clock), \`results.tsv\`. They hold USB serial numbers."
+    echo
+    echo "To add this device to the community list: paste this report into a new Device report at https://github.com/mechanicsunlocked/winplug/issues/new?template=device-report.yml and add the name and version of the service program."
   } >"$out/report.md"
   say
   if ((failed)); then

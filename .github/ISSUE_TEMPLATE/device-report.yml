@@ -1,0 +1,94 @@
+name: Device report
+description: You tried a USB device with Winplug. Tell us what happened, so it can go into the list of tested devices.
+title: "Device report: "
+labels: ["device-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Good and bad results are both useful.
+        Please leave out serial numbers and anything about a customer (frame numbers, VINs, names, screenshots of a customer's vehicle).
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: Name and model, as you would say it to a colleague.
+      placeholder: Shimano SM-PCE02
+    validations:
+      required: true
+  - type: input
+    id: usbid
+    attributes:
+      label: USB id
+      description: The vendor:product id from `winplug list` or `lsusb`.
+      placeholder: "1e44:7151"
+    validations:
+      required: true
+  - type: input
+    id: program
+    attributes:
+      label: Program in Windows
+      description: Name and version of the service program, if you used one.
+      placeholder: Bosch DiagnosticTool 3, 21.8.16
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - works (the program did its real work with the device)
+        - device works (Windows has it with a driver; program not tried or does not run)
+        - partly (say below what does not work)
+        - fails (Windows does not get the device, or loses it)
+    validations:
+      required: true
+  - type: checkboxes
+    id: done
+    attributes:
+      label: What did you do with it?
+      options:
+        - label: Read-out or diagnosis
+        - label: Settings or coding written to the vehicle or part
+        - label: Firmware or software update
+        - label: Unplug and replug while Windows ran
+        - label: Windows restart with the device assigned
+        - label: Closed the lid or let the laptop idle with the device in Windows
+  - type: input
+    id: guest
+    attributes:
+      label: Windows guest
+      description: Omarchy's standard VM, or your own? Which Windows?
+      placeholder: Omarchy standard VM, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Machine and Omarchy version
+      description: "`omarchy version` prints the version."
+      placeholder: ThinkPad T16 Gen 5, Omarchy 4.6.3
+  - type: input
+    id: winplug
+    attributes:
+      label: Winplug version
+      description: The first line of `winplug doctor`, or the version in the plugin list.
+      placeholder: 0.4.2
+  - type: textarea
+    id: report
+    attributes:
+      label: Test report (optional)
+      description: If you ran `tools/proof/prove.sh`, paste its `report.md` here. It holds no serial numbers. Do not paste the raw logs.
+      render: markdown
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything that surprised you. If something failed, what did you see, and what does `winplug doctor` say?
+  - type: dropdown
+    id: who
+    attributes:
+      label: Who wrote this report?
+      options:
+        - I did
+        - An AI agent on my machine, and I read it before it was sent
+    validations:
+      required: true
